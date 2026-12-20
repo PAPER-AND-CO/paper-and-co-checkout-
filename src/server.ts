@@ -1,21 +1,44 @@
+
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { createCart } from "./cart.js";
+import { createOrder } from "./orders.js";
 import {
-  createOrder,
-  getOrder,
-  updateOrderStatus
-} from "./orders.js";
+  initializeApp,
+  cert,
+  getApps
+} from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
 
 dotenv.config();
 
+// Firebase verbinden
+const serviceAccountJson =
+  process.env.FIREBASE_SERVICE_ACCOUNT;
+
+if (!serviceAccountJson) {
+  throw new Error("FIREBASE_SERVICE_ACCOUNT fehlt.");
+}
+
+const serviceAccount = JSON.parse(serviceAccountJson);
+
+if (!getApps().length) {
+  initializeApp({
+    credential: cert(serviceAccount)
+  });
+}
+
+const db = getFirestore();
+
+// Server starten
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
 app.use(express.json({ limit: "20kb" }));
 
+// Startseite
 app.get("/", (_req, res) => {
   res.json({
     system: "P&C Pay",
@@ -25,6 +48,7 @@ app.get("/", (_req, res) => {
   });
 });
 
+// Gesundheitsprüfung
 app.get("/api/health", (_req, res) => {
   res.json({
     success: true,
@@ -53,11 +77,15 @@ app.post("/api/cart/preview", (req, res) => {
   }
 });
 
-// Bestellung erstellen
-app.post("/api/orders", (req, res) => {
+// Bestellung erstellen und speichern
+app.post("/api/orders", async (req, res) => {
   try {
     const cart = createCart(req.body?.items);
     const order = createOrder(cart);
+
+    await db.collection("orders")
+      .doc(order.orderId)
+      .set(order);
 
     res.status(201).json({
       success: true,
@@ -68,57 +96,87 @@ app.post("/api/orders", (req, res) => {
       success: false,
       error: error instanceof Error
         ? error.message
-        : "Bestellung konnte nicht erstellt werden."
+        : "Bestellung konnte nicht gespeichert werden."
     });
   }
 });
 
 // Bestellung abrufen
-app.get("/api/orders/:orderId", (req, res) => {
-  const order = getOrder(req.params.orderId);
+app.get("/api/orders/:orderId", async (req, res) => {
+  try {
+    const snapshot = await db.collection("orders")
+      .doc(req.params.orderId)
+      .get();
 
-  if (!order) {
-    return res.status(404).json({
+    if (!snapshot.exists) {
+      res.status(404).json({
+        success: false,
+        error: "Bestellung nicht gefunden."
+      });
+      return;
+    }
+
+    res.json({
+      success: true,
+      order: snapshot.data()
+    });
+  } catch {
+    res.status(500).json({
       success: false,
-      error: "Bestellung nicht gefunden."
+      error: "Bestellung konnte nicht abgerufen werden."
     });
   }
-
-  res.json({
-    success: true,
-    order
-  });
 });
 
-// Bestellstatus aktualisieren
-app.patch("/api/orders/:orderId/status", (req, res) => {
-  const allowedStatuses = ["pending", "paid", "cancelled"];
+// Bestellstatus aktualisieren (nur Testbetrieb!)
+app.patch("/api/orders/:orderId/status", async (req, res) => {
+  const allowedStatuses = [
+    "pending",
+    "paid",
+    "cancelled"
+  ];
 
   if (!allowedStatuses.includes(req.body?.status)) {
-    return res.status(400).json({
+    res.status(400).json({
       success: false,
       error: "Ungültiger Bestellstatus."
     });
+    return;
   }
 
-  const order = updateOrderStatus(
-    req.params.orderId,
-    req.body.status
-  );
+  try {
+    const orderRef = db.collection("orders")
+      .doc(req.params.orderId);
 
-  if (!order) {
-    return res.status(404).json({
+    const snapshot = await orderRef.get();
+
+    if (!snapshot.exists) {
+      res.status(404).json({
+        success: false,
+        error: "Bestellung nicht gefunden."
+      });
+      return;
+    }
+
+    await orderRef.update({
+      status: req.body.status
+    });
+
+    const updated = await orderRef.get();
+
+    res.json({
+      success: true,
+      order: updated.data()
+    });
+  } catch {
+    res.status(500).json({
       success: false,
-      error: "Bestellung nicht gefunden."
+      error: "Bestellstatus konnte nicht aktualisiert werden."
     });
   }
-
-  res.json({
-    success: true,
-    order
-  });
 });
 
+// Server starten
 app.listen(PORT, () => {
   console.log(`P&C Pay running on port ${PORT}`);
 });
