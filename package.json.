@@ -1,0 +1,25 @@
+
+{
+  "name": "paper-and-co-checkout",
+  "version": "1.0.0",
+  "private": true,
+  "description": "P&C Pay - Payment and Checkout Backend",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/express": "^5.0.0",
+    "@types/cors": "^2.8.0",
+    "typescript": "^5.9.0",
+    "tsx": "^4.20.0"
+  }
+}
