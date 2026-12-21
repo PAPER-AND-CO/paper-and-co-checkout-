@@ -59,7 +59,9 @@ const app = express();
 
 app.use(cors({
   origin: [
-    "https://paper-and-co.github.io"
+    "https://paper-and-co.github.io",
+    "http://localhost:8080",
+    "http://127.0.0.1:8080"
   ],
   methods: ["GET", "POST", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Stripe-Signature"]
