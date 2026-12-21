@@ -404,7 +404,7 @@ async function createCheckoutSession(req: express.Request, res: express.Response
     const shopUrl = "https://paper-and-co.github.io/paper-and-co/";
 
     const sessionParams = {
-      ui_mode: "custom",
+      ui_mode: "elements",
       mode: "payment",
       return_url:
         `${shopUrl}?payment=return&session_id={CHECKOUT_SESSION_ID}`,
