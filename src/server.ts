@@ -1,25 +1,45 @@
-
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import Stripe from "stripe";
+import { randomUUID } from "node:crypto";
+
 import { createCart } from "./cart.js";
 import { createOrder } from "./orders.js";
+
 import {
   initializeApp,
   cert,
   getApps
 } from "firebase-admin/app";
+
 import { getFirestore } from "firebase-admin/firestore";
 
 dotenv.config();
 
-// Firebase verbinden
-const serviceAccountJson =
-  process.env.FIREBASE_SERVICE_ACCOUNT;
+// --------------------------------------------------
+// KONFIGURATION
+// --------------------------------------------------
+
+const PORT = process.env.PORT || 3000;
+
+const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT;
+
+if (!stripeSecretKey) {
+  throw new Error("STRIPE_SECRET_KEY fehlt.");
+}
 
 if (!serviceAccountJson) {
   throw new Error("FIREBASE_SERVICE_ACCOUNT fehlt.");
 }
+
+const stripeClient = new Stripe(stripeSecretKey);
+
+// --------------------------------------------------
+// FIREBASE
+// --------------------------------------------------
 
 const serviceAccount = JSON.parse(serviceAccountJson);
 
@@ -31,24 +51,189 @@ if (!getApps().length) {
 
 const db = getFirestore();
 
-// Server starten
-const app = express();
-const PORT = process.env.PORT || 3000;
+// --------------------------------------------------
+// EXPRESS
+// --------------------------------------------------
 
-app.use(cors());
+const app = express();
+
+app.use(cors({
+  origin: [
+    "https://paper-and-co.github.io"
+  ],
+  methods: ["GET", "POST", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Stripe-Signature"]
+}));
+
+// --------------------------------------------------
+// STRIPE WEBHOOK
+// Wichtig: vor express.json() registrieren!
+// --------------------------------------------------
+
+app.post(
+  "/api/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    if (!webhookSecret) {
+      res.status(503).send("Webhook nicht konfiguriert.");
+      return;
+    }
+
+    const signature = req.get("stripe-signature");
+
+    if (!signature) {
+      res.status(400).send("Stripe-Signatur fehlt.");
+      return;
+    }
+
+    let event: Stripe.Event;
+
+    try {
+      event = stripeClient.webhooks.constructEvent(
+        req.body,
+        signature,
+        webhookSecret
+      );
+    } catch {
+      res.status(400).send("Ungültige Webhook-Signatur.");
+      return;
+    }
+
+    try {
+      if (
+        event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded"
+      ) {
+        const session = event.data.object as Stripe.Checkout.Session;
+
+        if (session.payment_status === "paid") {
+          const orderId =
+            session.metadata?.orderId ||
+            session.client_reference_id;
+
+          if (orderId) {
+            await db.collection("orders")
+              .doc(orderId)
+              .set({
+                status: "paid",
+                paymentStatus: "paid",
+                stripeSessionId: session.id,
+                paidAt: new Date().toISOString()
+              }, { merge: true });
+          }
+        }
+      }
+
+      if (event.type === "checkout.session.async_payment_failed") {
+        const session = event.data.object as Stripe.Checkout.Session;
+
+        const orderId =
+          session.metadata?.orderId ||
+          session.client_reference_id;
+
+        if (orderId) {
+          await db.collection("orders")
+            .doc(orderId)
+            .set({
+              status: "payment_failed",
+              paymentStatus: "failed",
+              stripeSessionId: session.id
+            }, { merge: true });
+        }
+      }
+
+      res.json({ received: true });
+    } catch (error) {
+      console.error("Webhook-Verarbeitung fehlgeschlagen:", error);
+      res.status(500).send("Webhook-Verarbeitung fehlgeschlagen.");
+    }
+  }
+);
+
+// JSON erst nach dem Webhook aktivieren.
 app.use(express.json({ limit: "20kb" }));
 
-// Startseite
+// --------------------------------------------------
+// HILFSFUNKTIONEN
+// --------------------------------------------------
+
+function cleanText(value: unknown, maxLength = 150): string {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, maxLength);
+}
+
+function normalizeCountry(value: unknown): string {
+  const country = cleanText(value, 80);
+
+  if (/^[A-Za-z]{2}$/.test(country)) {
+    return country.toUpperCase();
+  }
+
+  const normalized = country.toLowerCase();
+
+  if (
+    normalized === "deutschland" ||
+    normalized === "germany"
+  ) {
+    return "DE";
+  }
+
+  throw new Error("Bitte verwende einen gültigen Ländercode, z. B. DE.");
+}
+
+function normalizeAddress(address: any) {
+  if (!address || typeof address !== "object") {
+    throw new Error("Adresse fehlt.");
+  }
+
+  const result = {
+    line1: cleanText(address.line1, 150),
+    postal_code: cleanText(address.postal_code, 20),
+    city: cleanText(address.city, 100),
+    country: normalizeCountry(address.country)
+  };
+
+  if (
+    !result.line1 ||
+    !result.postal_code ||
+    !result.city
+  ) {
+    throw new Error("Bitte fülle die Adresse vollständig aus.");
+  }
+
+  return result;
+}
+
+function randomLetters(length: number): string {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let result = "";
+
+  for (let i = 0; i < length; i++) {
+    result += alphabet[
+      Math.floor(Math.random() * alphabet.length)
+    ];
+  }
+
+  return result;
+}
+
+// --------------------------------------------------
+// STARTSEITE
+// --------------------------------------------------
+
 app.get("/", (_req, res) => {
   res.json({
     system: "P&C Pay",
     company: "PAPER & CO.",
     status: "running",
-    version: "1.0.0"
+    version: "2.0.0"
   });
 });
 
-// Gesundheitsprüfung
+// --------------------------------------------------
+// GESUNDHEITSPRÜFUNG
+// --------------------------------------------------
+
 app.get("/api/health", (_req, res) => {
   res.json({
     success: true,
@@ -57,15 +242,27 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// Warenkorb berechnen
+// --------------------------------------------------
+// WARENKORB-VORSCHAU
+// --------------------------------------------------
+
 app.post("/api/cart/preview", (req, res) => {
   try {
     const cart = createCart(req.body?.items);
 
+    const giftEnabled =
+      req.body?.giftStudio?.enabled === true;
+
+    const giftFee = giftEnabled ? 70 : 0;
+
     res.json({
       success: true,
       currency: "EUR",
-      cart
+      cart: {
+        ...cart,
+        giftStudioFee: giftFee,
+        total: cart.total + giftFee
+      }
     });
   } catch (error) {
     res.status(400).json({
@@ -77,106 +274,218 @@ app.post("/api/cart/preview", (req, res) => {
   }
 });
 
-// Bestellung erstellen und speichern
-app.post("/api/orders", async (req, res) => {
+// --------------------------------------------------
+// CHECKOUT SESSION ERSTELLEN
+// --------------------------------------------------
+
+async function createCheckoutSession(req: express.Request, res: express.Response) {
+  let orderId: string | null = null;
+
   try {
-    const cart = createCart(req.body?.items);
+    const body = req.body || {};
+
+    // Warenkorb immer auf dem Server berechnen.
+    const cart = createCart(body.items);
+
+    // Kundendaten prüfen.
+    const customer = body.customer || {};
+
+    const customerName = cleanText(customer.name, 120);
+    const customerEmail = cleanText(customer.email, 254);
+
+    if (
+      !customerName ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)
+    ) {
+      throw new Error("Bitte gib einen gültigen Namen und eine gültige E-Mail-Adresse ein.");
+    }
+
+    const billingAddress = normalizeAddress(customer.address);
+
+    // Lieferadresse prüfen.
+    let shipping = null;
+
+    if (body.shipping) {
+      shipping = {
+        name: cleanText(body.shipping.name, 120),
+        address: normalizeAddress(body.shipping.address)
+      };
+
+      if (!shipping.name) {
+        throw new Error("Name der Lieferadresse fehlt.");
+      }
+    }
+
+    // Gift Studio: Aufpreis wird ausschließlich
+    // vom Server berechnet.
+    const giftInput = body.giftStudio || {};
+    const giftEnabled = giftInput.enabled === true;
+
+    const giftFee = giftEnabled ? 70 : 0;
+
+    const giftStudio = giftEnabled
+      ? {
+          enabled: true,
+          fee: giftFee,
+          ribbonColor: cleanText(giftInput.ribbonColor, 30),
+          cardDesign: cleanText(giftInput.cardDesign, 30),
+          cardColor: cleanText(giftInput.cardColor, 30),
+          greeting: cleanText(giftInput.greeting, 180)
+        }
+      : {
+          enabled: false,
+          fee: 0
+        };
+
+    const total = cart.total + giftFee;
+
+    // Bestellung zunächst als ausstehend speichern.
     const order = createOrder(cart);
+    orderId = order.orderId;
+
+    const orderData = {
+      ...order,
+      total,
+      status: "pending",
+      paymentStatus: "pending",
+      customer: {
+        name: customerName,
+        email: customerEmail,
+        address: billingAddress
+      },
+      shipping,
+      giftStudio,
+      stripeSessionId: null
+    };
 
     await db.collection("orders")
-      .doc(order.orderId)
-      .set(order);
+      .doc(orderId)
+      .set(orderData);
+
+    // Stripe-Positionen erstellen.
+    const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] =
+      cart.items.map(item => ({
+        price_data: {
+          currency: "eur",
+          unit_amount: item.unitPrice,
+          product_data: {
+            name: item.name
+          }
+        },
+        quantity: item.quantity
+      }));
+
+    lineItems.push({
+      price_data: {
+        currency: "eur",
+        unit_amount: cart.shipping,
+        product_data: {
+          name: "Briefversand"
+        }
+      },
+      quantity: 1
+    });
+
+    if (giftEnabled) {
+      lineItems.push({
+        price_data: {
+          currency: "eur",
+          unit_amount: giftFee,
+          product_data: {
+            name: "P&C Gift Studio"
+          }
+        },
+        quantity: 1
+      });
+    }
+
+    const shopUrl = "https://paper-and-co.github.io/paper-and-co/";
+
+    const sessionParams = {
+      ui_mode: "custom",
+      mode: "payment",
+      return_url:
+        `${shopUrl}?payment=return&session_id={CHECKOUT_SESSION_ID}`,
+      customer_email: customerEmail,
+      client_reference_id: orderId,
+      line_items: lineItems,
+      metadata: {
+        orderId,
+        company: "PAPER & CO."
+      },
+      payment_intent_data: {
+        metadata: {
+          orderId
+        }
+      },
+      integration_identifier:
+        `paperandco-${randomLetters(8)}`
+    } as Stripe.Checkout.SessionCreateParams;
+
+    const session = await stripeClient.checkout.sessions.create(
+      sessionParams,
+      {
+        idempotencyKey: `pc-checkout-${orderId}`
+      }
+    );
+
+    if (!session.client_secret) {
+      throw new Error("Stripe hat keinen Checkout-Schlüssel zurückgegeben.");
+    }
+
+    await db.collection("orders")
+      .doc(orderId)
+      .set({
+        stripeSessionId: session.id
+      }, { merge: true });
 
     res.status(201).json({
       success: true,
-      order
+      orderId,
+      sessionId: session.id,
+      clientSecret: session.client_secret,
+      amountTotal: total,
+      currency: "EUR"
     });
+
   } catch (error) {
+    if (orderId) {
+      await db.collection("orders")
+        .doc(orderId)
+        .set({
+          status: "checkout_error"
+        }, { merge: true })
+        .catch(() => undefined);
+    }
+
+    console.error("Checkout-Fehler:", error);
+
     res.status(400).json({
       success: false,
       error: error instanceof Error
         ? error.message
-        : "Bestellung konnte nicht gespeichert werden."
+        : "Checkout konnte nicht erstellt werden."
     });
   }
-});
+}
 
-// Bestellung abrufen
-app.get("/api/orders/:orderId", async (req, res) => {
-  try {
-    const snapshot = await db.collection("orders")
-      .doc(req.params.orderId)
-      .get();
+// Neuer Endpunkt.
+app.post(
+  "/api/create-checkout-session",
+  createCheckoutSession
+);
 
-    if (!snapshot.exists) {
-      res.status(404).json({
-        success: false,
-        error: "Bestellung nicht gefunden."
-      });
-      return;
-    }
+// Vorübergehender Kompatibilitäts-Endpunkt
+// für die bisherige index.html.
+app.post(
+  "/api/create-payment-intent",
+  createCheckoutSession
+);
 
-    res.json({
-      success: true,
-      order: snapshot.data()
-    });
-  } catch {
-    res.status(500).json({
-      success: false,
-      error: "Bestellung konnte nicht abgerufen werden."
-    });
-  }
-});
+// --------------------------------------------------
+// SERVER STARTEN
+// --------------------------------------------------
 
-// Bestellstatus aktualisieren (nur Testbetrieb!)
-app.patch("/api/orders/:orderId/status", async (req, res) => {
-  const allowedStatuses = [
-    "pending",
-    "paid",
-    "cancelled"
-  ];
-
-  if (!allowedStatuses.includes(req.body?.status)) {
-    res.status(400).json({
-      success: false,
-      error: "Ungültiger Bestellstatus."
-    });
-    return;
-  }
-
-  try {
-    const orderRef = db.collection("orders")
-      .doc(req.params.orderId);
-
-    const snapshot = await orderRef.get();
-
-    if (!snapshot.exists) {
-      res.status(404).json({
-        success: false,
-        error: "Bestellung nicht gefunden."
-      });
-      return;
-    }
-
-    await orderRef.update({
-      status: req.body.status
-    });
-
-    const updated = await orderRef.get();
-
-    res.json({
-      success: true,
-      order: updated.data()
-    });
-  } catch {
-    res.status(500).json({
-      success: false,
-      error: "Bestellstatus konnte nicht aktualisiert werden."
-    });
-  }
-});
-
-// Server starten
 app.listen(PORT, () => {
   console.log(`P&C Pay running on port ${PORT}`);
 });
