@@ -65,7 +65,7 @@ app.use(cors({
     "http://localhost:8080",
     "http://127.0.0.1:8080"
   ],
-  methods: ["GET", "POST", "OPTIONS"],
+  methods: ["GET", "POST", "PATCH", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Stripe-Signature", "Authorization"]
 }));
 
