@@ -294,12 +294,14 @@ async function createCheckoutSession(req: express.Request, res: express.Response
 
     const customerName = cleanText(customer.name, 120);
     const customerEmail = cleanText(customer.email, 254);
+    const customerPhone = cleanText(customer.phone, 30);
 
     if (
       !customerName ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail) ||
+      !customerPhone
     ) {
-      throw new Error("Bitte gib einen gültigen Namen und eine gültige E-Mail-Adresse ein.");
+      throw new Error("Bitte gib einen gültigen Namen, eine gültige E-Mail-Adresse und eine Telefonnummer ein.");
     }
 
     const billingAddress = normalizeAddress(customer.address);
@@ -353,6 +355,7 @@ async function createCheckoutSession(req: express.Request, res: express.Response
       customer: {
         name: customerName,
         email: customerEmail,
+        phone: customerPhone,
         address: billingAddress
       },
       shipping,
@@ -409,6 +412,9 @@ async function createCheckoutSession(req: express.Request, res: express.Response
       return_url:
         `${shopUrl}?payment=return&session_id={CHECKOUT_SESSION_ID}`,
       customer_email: customerEmail,
+      phone_number_collection: {
+        enabled: true
+      },
       client_reference_id: orderId,
       line_items: lineItems,
       metadata: {
