@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import Stripe from "stripe";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHmac, timingSafeEqual } from "node:crypto";
 
 import { createCart } from "./cart.js";
 import { createOrder } from "./orders.js";
@@ -26,6 +26,8 @@ const PORT = process.env.PORT || 3000;
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
 const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT;
+const adminPassword = process.env.PANDC_ADMIN_PASSWORD;
+const adminSessionSecret = process.env.PANDC_ADMIN_SESSION_SECRET;
 
 if (!stripeSecretKey) {
   throw new Error("STRIPE_SECRET_KEY fehlt.");
@@ -64,7 +66,7 @@ app.use(cors({
     "http://127.0.0.1:8080"
   ],
   methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Stripe-Signature"]
+  allowedHeaders: ["Content-Type", "Stripe-Signature", "Authorization"]
 }));
 
 // --------------------------------------------------
@@ -154,6 +156,88 @@ app.post(
 
 // JSON erst nach dem Webhook aktivieren.
 app.use(express.json({ limit: "20kb" }));
+
+// --------------------------------------------------
+// GESCHÜTZTER ADMIN-ZUGANG
+// Passwort und Signaturschlüssel ausschließlich als
+// Render-Umgebungsvariablen hinterlegen.
+// --------------------------------------------------
+function createAdminToken(): string {
+  const payload = Buffer.from(JSON.stringify({ exp: Date.now() + 8 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = createHmac("sha256", adminSessionSecret!).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+function isValidAdminToken(token: string): boolean {
+  if (!adminSessionSecret) return false;
+  const parts = token.split(".");
+  if (parts.length !== 2) return false;
+  const expected = createHmac("sha256", adminSessionSecret).update(parts[0]).digest();
+  let supplied: Buffer;
+  try { supplied = Buffer.from(parts[1], "base64url"); } catch { return false; }
+  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+    return typeof payload.exp === "number" && payload.exp > Date.now();
+  } catch { return false; }
+}
+
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const header = req.get("authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!isValidAdminToken(token)) {
+    res.status(401).json({ success: false, error: "Bitte erneut anmelden." });
+    return;
+  }
+  next();
+}
+
+app.post("/api/admin/login", (req, res) => {
+  if (!adminPassword || !adminSessionSecret) {
+    res.status(503).json({ success: false, error: "Admin-Zugang ist auf dem Server noch nicht eingerichtet." });
+    return;
+  }
+  const supplied = typeof req.body?.password === "string" ? req.body.password : "";
+  const expected = Buffer.from(adminPassword);
+  const actual = Buffer.from(supplied);
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+    res.status(401).json({ success: false, error: "Das Passwort ist nicht richtig." });
+    return;
+  }
+  res.json({ success: true, token: createAdminToken(), expiresIn: 28800 });
+});
+
+app.get("/api/admin/orders", requireAdmin, async (_req, res) => {
+  try {
+    const snapshot = await db.collection("orders").orderBy("createdAt", "desc").limit(200).get();
+    res.json({ success: true, orders: snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) });
+  } catch (error) {
+    console.error("Admin-Bestellungen konnten nicht geladen werden:", error);
+    res.status(500).json({ success: false, error: "Bestellungen konnten nicht geladen werden." });
+  }
+});
+
+app.patch("/api/admin/orders/:orderId/status", requireAdmin, async (req, res) => {
+  const allowed = ["new", "processing", "shipped", "completed", "cancelled"];
+  const status = cleanText(req.body?.status, 30);
+  if (!allowed.includes(status)) {
+    res.status(400).json({ success: false, error: "Ungültiger Bearbeitungsstatus." });
+    return;
+  }
+  try {
+    const ref = db.collection("orders").doc(cleanText(req.params.orderId, 100));
+    const doc = await ref.get();
+    if (!doc.exists) {
+      res.status(404).json({ success: false, error: "Bestellung nicht gefunden." });
+      return;
+    }
+    await ref.set({ fulfillmentStatus: status, fulfillmentUpdatedAt: new Date().toISOString() }, { merge: true });
+    res.json({ success: true, orderId: doc.id, fulfillmentStatus: status });
+  } catch (error) {
+    console.error("Admin-Status konnte nicht gespeichert werden:", error);
+    res.status(500).json({ success: false, error: "Status konnte nicht gespeichert werden." });
+  }
+});
 
 // --------------------------------------------------
 // HILFSFUNKTIONEN
