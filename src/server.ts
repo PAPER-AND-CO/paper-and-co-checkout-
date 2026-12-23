@@ -14,6 +14,7 @@ import {
 } from "firebase-admin/app";
 
 import { getFirestore } from "firebase-admin/firestore";
+import { getAuth } from "firebase-admin/auth";
 
 dotenv.config();
 
@@ -110,21 +111,23 @@ app.post(
       ) {
         const session = event.data.object as Stripe.Checkout.Session;
 
-        if (session.payment_status === "paid") {
-          const orderId =
-            session.metadata?.orderId ||
-            session.client_reference_id;
-
-          if (orderId) {
-            await db.collection("orders")
-              .doc(orderId)
-              .set({
-                status: "paid",
-                paymentStatus: "paid",
-                stripeSessionId: session.id,
-                paidAt: new Date().toISOString()
-              }, { merge: true });
-          }
+        if (session.payment_status === "paid" && session.metadata?.type === "wallet_topup") {
+          const uid = session.metadata?.uid || "";
+          const amount = Number(session.metadata?.amountCents || 0);
+          if (!uid || !Number.isInteger(amount) || amount < 500 || amount > 5000) throw new Error("Ungültige Wallet-Aufladung.");
+          const walletRef = db.collection("wallets").doc(uid);
+          const transactionRef = walletRef.collection("transactions").doc(session.id);
+          await db.runTransaction(async (transaction) => {
+            const existing = await transaction.get(transactionRef);
+            if (existing.exists) return;
+            const wallet = await transaction.get(walletRef);
+            const currentBalance = Number(wallet.data()?.balanceCents || 0);
+            transaction.set(walletRef, { uid, balanceCents: currentBalance + amount, updatedAt: new Date().toISOString() }, { merge: true });
+            transaction.create(transactionRef, { type: "topup", amountCents: amount, currency: "eur", stripeSessionId: session.id, createdAt: new Date().toISOString(), status: "paid" });
+          });
+        } else if (session.payment_status === "paid") {
+          const orderId = session.metadata?.orderId || session.client_reference_id;
+          if (orderId) await db.collection("orders").doc(orderId).set({ status: "paid", paymentStatus: "paid", stripeSessionId: session.id, paidAt: new Date().toISOString() }, { merge: true });
         }
       }
 
@@ -236,6 +239,59 @@ app.patch("/api/admin/orders/:orderId/status", requireAdmin, async (req, res) =>
   } catch (error) {
     console.error("Admin-Status konnte nicht gespeichert werden:", error);
     res.status(500).json({ success: false, error: "Status konnte nicht gespeichert werden." });
+  }
+});
+
+// --------------------------------------------------
+// P&C WALLET – geschützte Firebase-Sitzung
+// --------------------------------------------------
+async function requireFirebaseUser(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const header = req.get("authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!token) { res.status(401).json({ success: false, error: "Bitte melde dich zuerst an." }); return; }
+  try {
+    const decoded = await getAuth().verifyIdToken(token);
+    (req as any).firebaseUid = decoded.uid;
+    next();
+  } catch {
+    res.status(401).json({ success: false, error: "Bitte melde dich erneut an." });
+  }
+}
+
+app.get("/api/wallet", requireFirebaseUser, async (req, res) => {
+  try {
+    const uid = (req as any).firebaseUid as string;
+    const walletRef = db.collection("wallets").doc(uid);
+    const wallet = await walletRef.get();
+    const transactions = await walletRef.collection("transactions").orderBy("createdAt", "desc").limit(30).get();
+    res.json({ success: true, balanceCents: Number(wallet.data()?.balanceCents || 0), transactions: transactions.docs.map(doc => ({ id: doc.id, ...doc.data() })) });
+  } catch (error) {
+    console.error("Wallet konnte nicht geladen werden:", error);
+    res.status(500).json({ success: false, error: "Guthaben konnte nicht geladen werden." });
+  }
+});
+
+app.post("/api/wallet/topup-session", requireFirebaseUser, async (req, res) => {
+  try {
+    const uid = (req as any).firebaseUid as string;
+    const amountCents = Number(req.body?.amountCents);
+    if (![500, 1000, 2000, 5000].includes(amountCents)) {
+      res.status(400).json({ success: false, error: "Bitte wähle 5 €, 10 €, 20 € oder 50 €." });
+      return;
+    }
+    const session = await stripeClient.checkout.sessions.create({
+      ui_mode: "elements",
+      mode: "payment",
+      return_url: "https://paper-and-co.github.io/paper-and-co/pandc.html?wallet=return&session_id={CHECKOUT_SESSION_ID}",
+      line_items: [{ price_data: { currency: "eur", unit_amount: amountCents, product_data: { name: "P&C Wallet-Guthaben" } }, quantity: 1 }],
+      metadata: { type: "wallet_topup", uid, amountCents: String(amountCents), company: "PAPER & CO." },
+      payment_intent_data: { metadata: { type: "wallet_topup", uid, amountCents: String(amountCents) } }
+    }, { idempotencyKey: "pc-wallet-" + uid + "-" + randomUUID() });
+    if (!session.client_secret) throw new Error("Stripe hat keinen Checkout-Schlüssel zurückgegeben.");
+    res.status(201).json({ success: true, sessionId: session.id, clientSecret: session.client_secret, amountCents });
+  } catch (error) {
+    console.error("Wallet-Aufladung konnte nicht gestartet werden:", error);
+    res.status(400).json({ success: false, error: error instanceof Error ? error.message : "Aufladung konnte nicht gestartet werden." });
   }
 });
 
