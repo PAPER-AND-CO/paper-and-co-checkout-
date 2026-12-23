@@ -122,7 +122,12 @@ app.post(
             if (existing.exists) return;
             const wallet = await transaction.get(walletRef);
             const currentBalance = Number(wallet.data()?.balanceCents || 0);
-            transaction.set(walletRef, { uid, balanceCents: currentBalance + amount, updatedAt: new Date().toISOString() }, { merge: true });
+            const oldBarcode = wallet.data()?.barcodeToken;
+            const barcodeToken = "PC" + randomUUID().replace(/-/g, "").toUpperCase();
+            const barcodeRef = db.collection("walletBarcodeTokens").doc(barcodeToken);
+            transaction.set(walletRef, { uid, balanceCents: currentBalance + amount, barcodeToken, updatedAt: new Date().toISOString() }, { merge: true });
+            if (oldBarcode) transaction.delete(db.collection("walletBarcodeTokens").doc(String(oldBarcode)));
+            transaction.create(barcodeRef, { uid, createdAt: new Date().toISOString(), active: true });
             transaction.create(transactionRef, { type: "topup", amountCents: amount, currency: "eur", stripeSessionId: session.id, createdAt: new Date().toISOString(), status: "paid" });
           });
         } else if (session.payment_status === "paid") {
@@ -262,12 +267,48 @@ app.get("/api/wallet", requireFirebaseUser, async (req, res) => {
   try {
     const uid = (req as any).firebaseUid as string;
     const walletRef = db.collection("wallets").doc(uid);
-    const wallet = await walletRef.get();
+    let wallet = await walletRef.get();
+    if (!wallet.data()?.barcodeToken) {
+      const barcodeToken = "PC" + randomUUID().replace(/-/g, "").toUpperCase();
+      await db.runTransaction(async (transaction) => {
+        const current = await transaction.get(walletRef);
+        if (!current.data()?.barcodeToken) {
+          transaction.set(walletRef, { uid, balanceCents: Number(current.data()?.balanceCents || 0), barcodeToken, updatedAt: new Date().toISOString() }, { merge: true });
+          transaction.create(db.collection("walletBarcodeTokens").doc(barcodeToken), { uid, createdAt: new Date().toISOString(), active: true });
+        }
+      });
+      wallet = await walletRef.get();
+    }
     const transactions = await walletRef.collection("transactions").orderBy("createdAt", "desc").limit(30).get();
-    res.json({ success: true, balanceCents: Number(wallet.data()?.balanceCents || 0), transactions: transactions.docs.map(doc => ({ id: doc.id, ...doc.data() })) });
+    res.json({ success: true, balanceCents: Number(wallet.data()?.balanceCents || 0), barcodeToken: wallet.data()?.barcodeToken || null, transactions: transactions.docs.map(doc => ({ id: doc.id, ...doc.data() })) });
   } catch (error) {
     console.error("Wallet konnte nicht geladen werden:", error);
     res.status(500).json({ success: false, error: "Guthaben konnte nicht geladen werden." });
+  }
+});
+
+app.post("/api/admin/wallet/scan", requireAdmin, async (req, res) => {
+  try {
+    const barcodeToken = String(req.body?.barcodeToken || "").trim().toUpperCase();
+    if (!/^PC[A-F0-9]{32}$/.test(barcodeToken)) {
+      res.status(400).json({ success: false, error: "Ungültiger P&C Barcode." });
+      return;
+    }
+    const tokenDoc = await db.collection("walletBarcodeTokens").doc(barcodeToken).get();
+    if (!tokenDoc.exists || tokenDoc.data()?.active !== true) {
+      res.status(404).json({ success: false, error: "Barcode ist nicht mehr gültig." });
+      return;
+    }
+    const uid = String(tokenDoc.data()?.uid || "");
+    const wallet = await db.collection("wallets").doc(uid).get();
+    if (!wallet.exists || wallet.data()?.barcodeToken !== barcodeToken) {
+      res.status(404).json({ success: false, error: "Barcode ist abgelaufen. Bitte Karte aktualisieren." });
+      return;
+    }
+    res.json({ success: true, balanceCents: Number(wallet.data()?.balanceCents || 0), member: "P&C Mitglied" });
+  } catch (error) {
+    console.error("Wallet-Barcode konnte nicht geprüft werden:", error);
+    res.status(500).json({ success: false, error: "Barcode konnte nicht geprüft werden." });
   }
 });
 
